@@ -2,6 +2,7 @@
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using popotranslation.Services;
 using PopoTranslation.Windows.Diagnostics;
 
 namespace popotranslation
@@ -18,6 +19,8 @@ namespace popotranslation
         private RegisteredWaitHandle? _activateWait;
         private MainWindow? _window;
         private bool _isPrimary;
+        private readonly bool _silentStartup = StartupRegistration.IsSilentLaunch(Environment.GetCommandLineArgs());
+        private int _activationRequested;
 
         /// <summary>
         /// Initializes the singleton application object. This is the first line of authored code
@@ -43,15 +46,18 @@ namespace popotranslation
             _isPrimary = createdNew;
             if (!createdNew)
             {
-                // A second process only wakes the existing instance and exits below.
-                try
+                // A normal second process wakes the existing instance and exits below.
+                if (!_silentStartup)
                 {
-                    using var activate = EventWaitHandle.OpenExisting(ActivateEventName);
-                    activate.Set();
-                }
-                catch (WaitHandleCannotBeOpenedException)
-                {
-                    // The owner is exiting; the operating system will release the mutex.
+                    try
+                    {
+                        using var activate = EventWaitHandle.OpenExisting(ActivateEventName);
+                        activate.Set();
+                    }
+                    catch (WaitHandleCannotBeOpenedException)
+                    {
+                        // The owner is exiting; the operating system will release the mutex.
+                    }
                 }
                 _instanceMutex.Dispose();
                 _instanceMutex = null;
@@ -63,7 +69,8 @@ namespace popotranslation
                 _activateEvent,
                 (_, _) =>
                 {
-                    var window = _window;
+                    Volatile.Write(ref _activationRequested, 1);
+                    var window = Volatile.Read(ref _window);
                     if (window is null) return;
                     window.DispatcherQueue.TryEnqueue(window.ShowSettings);
                 },
@@ -84,8 +91,9 @@ namespace popotranslation
                 return;
             }
 
-            _window = new MainWindow();
-            _window.Activate();
+            var window = new MainWindow(startSilently: _silentStartup);
+            Volatile.Write(ref _window, window);
+            if (!_silentStartup || Volatile.Read(ref _activationRequested) != 0) window.Activate();
         }
     }
 }

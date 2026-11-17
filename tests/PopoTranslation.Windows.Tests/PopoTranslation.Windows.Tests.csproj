@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Services/StartupRegistration.cs" Link="StartupRegistration.cs" />
     <ProjectReference Include="../../src/PopoTranslation.Windows/PopoTranslation.Windows.csproj" />
   </ItemGroup>
 </Project>

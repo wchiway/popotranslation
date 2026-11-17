@@ -40,6 +40,12 @@
                             </ComboBox>
                             <ToggleSwitch x:Name="StartupToggle" Header="开机自启动" IsEnabled="False" OnContent="开启" OffContent="关闭" Toggled="Startup_Toggled" />
                             <TextBlock Text="登录 Windows 后启动应用。Windows 启动应用设置可能影响此选项；移动程序前请先关闭。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel Margin="24,0,0,0" Spacing="8">
+                                <ToggleSwitch x:Name="StartupSilentToggle" Header="静默启动" IsEnabled="False"
+                                              OnContent="开启" OffContent="关闭" Toggled="Startup_Toggled" />
+                                <TextBlock Text="登录时仅驻留托盘，不显示设置窗口；手动启动不受影响。"
+                                           TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
                             <ToggleSwitch x:Name="NotificationsToggle" Header="通知" IsEnabled="False" OnContent="开启" OffContent="关闭" Toggled="AppSettings_Toggled" />
                             <ToggleSwitch x:Name="VerifyReplacementToggle" Header="回填后检测" IsEnabled="False" OnContent="开启" OffContent="关闭" Toggled="AppSettings_Toggled" />
                             <TextBlock Text="关闭后跳过回填提交后的确认检查；写入前的安全验证仍然执行。" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />

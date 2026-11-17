@@ -13,7 +13,7 @@ public sealed partial class MainWindow : Window
     private readonly ApplicationController _controller;
     private bool _exiting;
 
-    public MainWindow()
+    public MainWindow(bool startSilently = false)
     {
         InitializeComponent();
         var iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "PopoTranslation.ico");
@@ -29,9 +29,18 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += OnClosing;
         Settings.ExitForUpdate = ExitApplication;
         _controller = new ApplicationController(Settings, DispatcherQueue, ShowSettings, ExitApplication, iconPath);
-        _ = _controller.InitializeAsync().ContinueWith(
+        _ = InitializeControllerAsync(startSilently).ContinueWith(
             task => DiagnosticLog.Write($"event=initialize-failed type={task.Exception?.InnerException?.GetType().Name ?? "unknown"}"),
             CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+    }
+
+    private async Task InitializeControllerAsync(bool startSilently)
+    {
+        try { await _controller.InitializeAsync(); }
+        finally
+        {
+            if (startSilently && !_exiting && !_controller.CanHide) ShowSettings();
+        }
     }
 
     private void ResizeForContent()

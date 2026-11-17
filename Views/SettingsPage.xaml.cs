@@ -198,12 +198,16 @@ public sealed partial class SettingsPage : Page
         _updatingStartup = true;
         try
         {
-            StartupToggle.IsOn = StartupRegistration.IsEnabled();
+            var enabled = StartupRegistration.IsEnabled(out var silent);
+            StartupToggle.IsOn = enabled;
+            StartupSilentToggle.IsOn = silent;
             StartupToggle.IsEnabled = true;
+            StartupSilentToggle.IsEnabled = enabled;
         }
         catch (Exception)
         {
             StartupToggle.IsEnabled = false;
+            StartupSilentToggle.IsEnabled = false;
             SetStatus("无法读取开机自启动设置。", true);
         }
         finally { _updatingStartup = false; }
@@ -214,7 +218,8 @@ public sealed partial class SettingsPage : Page
         if (_updatingStartup) return;
         try
         {
-            StartupRegistration.SetEnabled(StartupToggle.IsOn);
+            StartupRegistration.SetEnabled(StartupToggle.IsOn, StartupSilentToggle.IsOn);
+            RefreshStartup();
         }
         catch (Exception)
         {

@@ -11,6 +11,8 @@ static void Check(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
+StartupRegistrationChecks.Run();
+
 var clipboardAttempts = 0;
 var backup = await ClipboardService.TryReadClipboardAsync(() => 7, () =>
 {
