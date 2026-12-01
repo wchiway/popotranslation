@@ -1,21 +1,21 @@
 # 架构
 
-PopoTranslation 是单进程 Windows 桌面程序。设置窗口本身是 WinUI 3；跨应用输入、托盘和热键通过 Win32 与 UI Automation 实现。
+PopoTranslation 是单进程 Windows 桌面程序。设置界面和应用生命周期由 WPF 管理；跨应用输入、托盘和热键通过独立的 Windows/Win32 服务实现。WPF 重写尚未完成真实桌面和兼容性验收，自动构建与契约检查不等于运行验收。
 
 ```text
-WinUI SettingsPage
+WPF SettingsPage
         |
 ApplicationController (应用生命周期、配置、快捷键、翻译流程)
-        |
-        +-- PopoTranslation.Core        翻译契约、任务协调、配置契约
+        |  IUiDispatcher / WPF Dispatcher 适配
+        +-- PopoTranslation.Core          翻译契约、任务协调、配置契约
         +-- PopoTranslation.Infrastructure JSON 设置、DPAPI 凭据
-        +-- PopoTranslation.Providers   四种 AI 协议适配
-        +-- PopoTranslation.Windows     热键、托盘、UIA 读取与保守回填
+        +-- PopoTranslation.Providers     四种 AI 协议适配
+        +-- PopoTranslation.Windows       热键、托盘、UIA 读取与保守回填
 ```
 
 ## 启动与常驻
 
-`App` 使用本机会话级命名互斥量保证只有一个实例。第二个实例通过命名事件唤醒第一个实例并退出；第一个实例隐藏消息窗口和托盘图标持续运行。关闭设置窗口时隐藏 `AppWindow`，从托盘选择“退出”才销毁控制器、消息窗口和 UI Automation 工作线程。
+WPF 应用入口负责创建窗口、单实例状态和应用控制器。UI 回调经应用自有的 `IUiDispatcher` 边界派发到 WPF Dispatcher；原生消息窗口和托盘仍由 Windows 模块管理。静默启动、早期激活、托盘不可用回退、关闭隐藏与显式退出的 WPF 行为仍待桌面验收。
 
 ## 快捷键与读取流程
 
@@ -26,9 +26,11 @@ ApplicationController (应用生命周期、配置、快捷键、翻译流程)
 5. 取得快照后才回到 UI 线程更新状态并读取密钥。
 6. 翻译任务由 `TranslationCoordinator` 管理；新任务使旧任务失效，结果必须属于当前任务才能进入回填。
 
+上述输入和翻译安全边界来自现有 Core/Windows 实现；WPF UI 接线后的端到端行为尚待实测。
+
 ## 回填
 
-- UIA 可写 `Edit` 控件（包括多行）使用 ValuePattern 整框写入，写入后读回一致才报告已应用。
+- UI Automation 可写 `Edit` 控件（包括多行）使用 ValuePattern 整框写入，写入后读回一致才报告已应用。
 - 选区、TextPattern-only 富文本和剪贴板快照使用剪贴板粘贴；整框会再次 Ctrl+A，选区直接 Ctrl+V。写入前会重新复制并比较原文/选区。
 - 终端、密码框、只读控件、无法验证的目标和无法确认的内容一律转手动应用，结果保留在设置页供复制。
 - 跨进程检查和写入不是原子事务，UIA 调用也可能阻塞；剪贴板粘贴没有目标应用的完成确认，因此不承诺任意应用的撤销栈、输入法组合或原子替换。
@@ -44,7 +46,7 @@ ApplicationController (应用生命周期、配置、快捷键、翻译流程)
 
 ## 线程
 
-- WinUI 线程：界面和设置回调。
+- WPF UI 线程：界面和设置回调；`IUiDispatcher` 是控制器与 WPF Dispatcher 的适配边界。
 - 原生消息线程（STA）：热键、托盘和隐藏窗口。
 - UI Automation 线程（MTA）：读取和回填。
 - 线程池：网络请求和通知派发。
