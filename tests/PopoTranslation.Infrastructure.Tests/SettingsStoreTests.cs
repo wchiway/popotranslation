@@ -135,6 +135,37 @@ public class SettingsStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task MultipleLegacyProfilesRetainActiveSelectionAndCredentialReferences()
+    {
+        // Captured schema-1 shape with fictional values, independent of either UI host.
+        const string legacyJson = """
+            {"SchemaVersion":1,"Providers":[
+              {"Id":"fixture-ai","Name":"Fixture AI","Protocol":"OpenAiResponses","BaseUrl":"https://example.invalid/v1","ModelId":"fixture-model","CredentialReference":"old-ai-reference","TimeoutSeconds":30},
+              {"Id":"fixture-machine","Name":"Fixture Machine","Protocol":"BaiduTranslate","BaseUrl":"https://example.invalid","ModelId":"","CredentialReference":"old-primary-reference","SecondaryCredentialReference":"old-secondary-reference","TimeoutSeconds":45}
+            ],"ActiveProviderId":"fixture-machine","TargetLanguage":"English","SourceLanguage":null,"Style":null,"SelectionHotkey":"Ctrl+Shift+F8","WholeControlHotkey":"Ctrl+Shift+F9"}
+            """;
+        Directory.CreateDirectory(_directory);
+        await File.WriteAllTextAsync(PathName, legacyJson, TestContext.Current.CancellationToken);
+        var store = new JsonSettingsStore(PathName);
+        var loaded = await store.LoadAsync(TestContext.Current.CancellationToken);
+        Assert.NotNull(loaded);
+        Assert.Equal("fixture-machine", loaded.ActiveProviderId);
+        Assert.Equal(["fixture-ai", "fixture-machine"], loaded.Providers.Select(profile => profile.Id));
+        Assert.Equal("old-ai-reference", loaded.Providers[0].CredentialReference);
+        Assert.Equal("old-primary-reference", loaded.Providers[1].CredentialReference);
+        Assert.Equal("old-secondary-reference", loaded.Providers[1].SecondaryCredentialReference);
+        Assert.Null(loaded.Providers[0].AdvancedConfigurationReference);
+        Assert.Equal(legacyJson, await File.ReadAllTextAsync(PathName, TestContext.Current.CancellationToken));
+        await store.SaveAsync(loaded, TestContext.Current.CancellationToken);
+        var saved = await store.LoadAsync(TestContext.Current.CancellationToken);
+        Assert.NotNull(saved);
+        Assert.Equal(loaded.ActiveProviderId, saved.ActiveProviderId);
+        Assert.Equal(loaded.Providers.ToArray(), saved.Providers.ToArray());
+        Assert.Equal(loaded.SelectionHotkey, saved.SelectionHotkey);
+        Assert.Equal(loaded.WholeControlHotkey, saved.WholeControlHotkey);
+    }
+
+    [Fact]
     public async Task CancelledSavePreservesExistingFile()
     {
         var store = new JsonSettingsStore(PathName);

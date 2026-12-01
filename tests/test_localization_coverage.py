@@ -1,17 +1,18 @@
 """Every Chinese UI literal must have an English mapping or an explicit exception.
 
-Scanned: Views/*.cs, Services/*.cs, src/PopoTranslation.Windows/**/*.cs.
+Scanned: App.xaml(.cs), MainWindow.xaml(.cs), Views/**/*.cs, Views/**/*.xaml, Services/*.cs, src/PopoTranslation.Windows/**/*.cs.
 Mapping source: Views/UiLocalization.cs. Exceptions: tests/localization_exceptions.txt.
 """
 
 from pathlib import Path
 import re
 import unittest
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 DICTIONARY = ROOT / "Views" / "UiLocalization.cs"
 EXCEPTIONS = ROOT / "tests" / "localization_exceptions.txt"
-SCAN_GLOBS = ("Views/*.cs", "Services/*.cs", "src/PopoTranslation.Windows/**/*.cs")
+SCAN_GLOBS = ("Views/**/*.cs", "Views/**/*.xaml", "App.xaml", "App.xaml.cs", "MainWindow.xaml", "MainWindow.xaml.cs", "Services/*.cs", "src/PopoTranslation.Windows/**/*.cs")
 
 KEY = re.compile(r'\["((?:[^"\\]|\\.)+)"\]\s*=')
 # Plain literals only; interpolated ($"...") and raw ("""...""") strings are skipped by the lookbehind and the regex shape.
@@ -31,9 +32,21 @@ def strip_line_comment(line):
     return line
 
 
-def chinese_literals(path):
+def xaml_literals(source):
     found = set()
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
+    for element in ET.fromstring(source).iter():
+        for value in (*element.attrib.values(), element.text or "", element.tail or ""):
+            if CJK.search(value):
+                found.add(value.strip())
+    return found
+
+
+def chinese_literals(path):
+    source = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".xaml":
+        return xaml_literals(source)
+    found = set()
+    for line in source.splitlines():
         for match in LITERAL.finditer(strip_line_comment(line)):
             text = match.group(1).encode().decode("unicode_escape", errors="ignore") if "\\u" in match.group(1) else match.group(1)
             if CJK.search(text):
@@ -60,6 +73,16 @@ class LocalizationCoverageTests(unittest.TestCase):
 
     def test_dictionary_has_entries(self):
         self.assertGreater(len(self.keys), 100)
+
+    def test_xaml_scanner_detects_unmapped_attributes_and_inline_text(self):
+        attribute = "未映射的界面测试文案"
+        inline = "未映射的链接测试文案"
+        source = f'<TextBlock Text="{attribute}"><Hyperlink>{inline}</Hyperlink></TextBlock>'
+        missing = xaml_literals(source) - self.keys - self.exceptions
+        self.assertEqual({attribute, inline}, missing)
+
+    def test_xaml_comments_are_not_ui_literals(self):
+        self.assertEqual(set(), xaml_literals('<Grid><!-- 不需要翻译的测试注释 --></Grid>'))
 
     def test_every_chinese_literal_is_localized_or_excepted(self):
         missing = sorted(self.literals - self.keys - self.exceptions)

@@ -15,6 +15,7 @@
     <Project Path="tests/PopoTranslation.Infrastructure.Tests/PopoTranslation.Infrastructure.Tests.csproj" />
     <Project Path="tests/PopoTranslation.Providers.Tests/PopoTranslation.Providers.Tests.csproj" />
     <Project Path="tests/PopoTranslation.Windows.Tests/PopoTranslation.Windows.Tests.csproj" />
+    <Project Path="tests/PopoTranslation.Wpf.Tests/PopoTranslation.Wpf.Tests.csproj" />
   </Folder>
   <Project Path="popotranslation.csproj">
     <Platform Solution="*|ARM64" Project="ARM64" />
