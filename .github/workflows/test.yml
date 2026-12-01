@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - WPF
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -35,23 +36,58 @@ jobs:
             Directory.Packages.props
             **/*.csproj
 
-      - name: Set up Visual Studio MSBuild
-        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
-
       - name: Build solution
-        run: msbuild popotranslation.slnx -restore -target:Build -property:Configuration=Debug -property:Platform=x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = Join-Path $env:RUNNER_TEMP 'popo-test-artifacts'
+          dotnet build popotranslation.slnx --configuration Debug --property:Platform=x64 "--property:ArtifactsPath=$artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Solution build failed.' }
 
       - name: Test core
-        run: dotnet test tests/PopoTranslation.Core.Tests/PopoTranslation.Core.Tests.csproj --configuration Debug
+        shell: pwsh
+        run: |
+          $artifacts = Join-Path $env:RUNNER_TEMP 'popo-test-artifacts'
+          dotnet test tests/PopoTranslation.Core.Tests/PopoTranslation.Core.Tests.csproj --configuration Debug "--property:ArtifactsPath=$artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Core tests failed.' }
 
       - name: Test infrastructure
-        run: dotnet test tests/PopoTranslation.Infrastructure.Tests/PopoTranslation.Infrastructure.Tests.csproj --configuration Debug
+        shell: pwsh
+        run: |
+          $artifacts = Join-Path $env:RUNNER_TEMP 'popo-test-artifacts'
+          dotnet test tests/PopoTranslation.Infrastructure.Tests/PopoTranslation.Infrastructure.Tests.csproj --configuration Debug "--property:ArtifactsPath=$artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Infrastructure tests failed.' }
 
       - name: Test providers
-        run: dotnet test tests/PopoTranslation.Providers.Tests/PopoTranslation.Providers.Tests.csproj --configuration Debug
+        shell: pwsh
+        run: |
+          $artifacts = Join-Path $env:RUNNER_TEMP 'popo-test-artifacts'
+          dotnet test tests/PopoTranslation.Providers.Tests/PopoTranslation.Providers.Tests.csproj --configuration Debug "--property:ArtifactsPath=$artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Provider tests failed.' }
 
-      - name: Run Windows checks
-        run: dotnet run --project tests/PopoTranslation.Windows.Tests/PopoTranslation.Windows.Tests.csproj --configuration Debug
+      - name: Build and run Windows checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = Join-Path $env:RUNNER_TEMP 'popo-test-artifacts'
+          dotnet build tests/PopoTranslation.Windows.Tests/PopoTranslation.Windows.Tests.csproj --configuration Debug --property:Platform=x64 "--property:ArtifactsPath=$artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows check build failed.' }
+          $check = Get-ChildItem -LiteralPath $artifacts -Filter 'PopoTranslation.Windows.Tests.exe' -File -Recurse | Select-Object -First 1
+          if (-not $check) { throw 'Windows check executable was not found.' }
+          & $check.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Windows checks failed.' }
+
+      - name: Build and run WPF contract checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = Join-Path $env:RUNNER_TEMP 'popo-test-artifacts'
+          dotnet build tests/PopoTranslation.Wpf.Tests/PopoTranslation.Wpf.Tests.csproj --configuration Debug --property:Platform=x64 "--property:ArtifactsPath=$artifacts"
+          if ($LASTEXITCODE -ne 0) { throw 'WPF contract check build failed.' }
+          $check = Get-ChildItem -LiteralPath $artifacts -Filter 'PopoTranslation.Wpf.Tests.exe' -File -Recurse | Select-Object -First 1
+          if (-not $check) { throw 'WPF contract check executable was not found.' }
+          & $check.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'WPF contract checks failed.' }
 
       - name: Test release scripts
         run: python -I -B -m unittest discover -s scripts -p "test_*.py" -v

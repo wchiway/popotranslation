@@ -98,18 +98,10 @@ jobs:
             Directory.Packages.props
             **/*.csproj
 
-      - name: Locate build dependencies
+      - name: Verify .NET SDK is available
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere is missing.' }
-          $msbuildPaths = @(& $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe')
-          if ($LASTEXITCODE -ne 0) { throw "vswhere failed with exit code $LASTEXITCODE." }
-          $msbuild = $msbuildPaths | Select-Object -First 1
-          if (-not $msbuild -or -not (Test-Path -LiteralPath $msbuild)) { throw 'Visual Studio MSBuild is missing.' }
           if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { throw '.NET SDK is missing.' }
-          "MSBUILD_PATH=$msbuild" >> $env:GITHUB_ENV
 
       # Official download and verification instructions checked 2026-10-29:
       # https://jrsoftware.org/isdl.php and https://jrsoftware.org/isdl-verify.php
@@ -144,7 +136,7 @@ jobs:
             if (Test-Path -LiteralPath $path) { throw "Output path already exists: $path" }
           }
           New-Item -ItemType Directory -Path $output, $artifacts | Out-Null
-          & $env:MSBUILD_PATH popotranslation.csproj -restore -target:Publish -property:Configuration=Release -property:Platform=x64 -property:WindowsAppSDKSelfContained=true "-property:Version=$env:VERSION" "-property:PublishDir=$publish\"
+          dotnet publish popotranslation.csproj --configuration Release --runtime win-x64 --self-contained true --property:Platform=x64 --property:PublishSingleFile=false --property:PublishTrimmed=false "--property:ArtifactsPath=$artifacts" --output $publish "--property:Version=$env:VERSION"
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $publish 'popotranslation.exe'))) { throw 'Application publish failed.' }
           $unsafe = Get-ChildItem -LiteralPath $publish -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $_.Name -match '(?i)^(settings\.json|preferences\.json|\.env($|\.)|logs$|secrets$)|\.(db|sqlite|sqlite3)(-|$)|\.log$|\.secrets\.json$|\.(pfx|p12)$' }
           if ($unsafe) { throw 'Publish output contains potentially sensitive files or reparse points.' }
