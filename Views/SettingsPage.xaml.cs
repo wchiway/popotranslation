@@ -7,15 +7,16 @@ using System.Security.Cryptography;
 using System.Text;
 using popotranslation.Services;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Automation;
-using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Input;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.System;
-using Windows.UI.Core;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
 using PopoTranslation.Core;
 using PopoTranslation.Windows.Diagnostics;
 
@@ -75,8 +76,8 @@ public sealed partial class SettingsPage : Page
     private bool _updatingStartup;
     private string _language = "zh-CN";
     private string _statusMessage = "保存设置后，使用快捷键开始翻译。";
-    private bool _statusWasSet;
     private readonly List<(Action<string> Set, string Original)> _localizedProperties = [];
+    private readonly HashSet<Window> _activeDialogs = [];
     private bool _historyBusy;
     private int _historyGeneration;
     private bool _historyRefreshPending;
@@ -84,7 +85,14 @@ public sealed partial class SettingsPage : Page
     private const int MaxVisibleHistory = 50;
     private const int HistoryPreviewLength = 120;
 
+    private bool _disposed;
+    private readonly ThemeResources _themeResources;
+    private readonly Action<string> _reportMissingLocalization;
+    private CancellationTokenSource? _updateCancellation;
+    private Window? _ownerWindow;
+
     public event Action<string, string, bool, bool>? ApplicationSettingsChanged;
+    public event Action<bool>? ShortcutRecordingChanged;
     public Action? ExitForUpdate { get; set; }
 
     // Values are stable persistence identifiers, independent of the displayed language.
@@ -99,13 +107,13 @@ public sealed partial class SettingsPage : Page
             _language = language == "en-US" ? "en-US" : "zh-CN";
             AppLanguageBox.SelectedIndex = _language == "en-US" ? 1 : 0;
             AppThemeBox.SelectedIndex = theme switch { "Light" => 1, "Dark" => 2, _ => 0 };
-            NotificationsToggle.IsOn = notificationsEnabled;
-            VerifyReplacementToggle.IsOn = verifyReplacement;
+            NotificationsToggle.IsChecked = notificationsEnabled;
+            VerifyReplacementToggle.IsChecked = verifyReplacement;
             AppLanguageBox.IsEnabled = enableControls;
             AppThemeBox.IsEnabled = enableControls;
             NotificationsToggle.IsEnabled = enableControls;
             VerifyReplacementToggle.IsEnabled = enableControls;
-            RequestedTheme = theme switch { "Light" => ElementTheme.Light, "Dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+            _themeResources.SetTheme(theme);
             RefreshLanguage();
         }
         finally { _updatingApplicationSettings = false; }
@@ -125,6 +133,8 @@ public sealed partial class SettingsPage : Page
     {
         if (_language != "en-US") return chinese;
         if (UiLocalization.English.TryGetValue(chinese, out var translated)) return translated;
+        // Protocol/credential identifiers are displayed verbatim, not missing UI translations.
+        if (!chinese.Any(static character => character >= 0x3400 && character <= 0x9fff)) return chinese;
         const string prefix = "UIA 将 ";
         const string protectedSuffix = " 标记为受保护；请确认焦点在聊天输入框，而不是密码或支付输入框。";
         const string unknownPrefix = "UIA 无法确认 ";
@@ -133,47 +143,45 @@ public sealed partial class SettingsPage : Page
             return $"UIA marks {chinese[prefix.Length..^protectedSuffix.Length]} as protected. Ensure focus is in a chat input box, not a credential or payment field.";
         if (chinese.StartsWith(unknownPrefix, StringComparison.Ordinal) && chinese.EndsWith(unknownSuffix, StringComparison.Ordinal))
             return $"UIA cannot determine whether {chinese[unknownPrefix.Length..^unknownSuffix.Length]} is protected. Put the cursor in a chat input box and try again.";
-        ReportMissingLocalization(chinese);
+        _reportMissingLocalization(chinese);
         return chinese;
+    }
+
+    private void AboutLink_RequestNavigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
+    {
+        if (_disposed || e.Uri.Scheme != Uri.UriSchemeHttps) return;
+        try { Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Exception) { SetStatus("无法打开项目主页，请重试。", true); }
+        e.Handled = true;
     }
 
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e)
     {
-        if (_busy) return;
+        if (_busy || _disposed || _updateCancellation is not null) return;
+        var cancellation = new CancellationTokenSource();
+        _updateCancellation = cancellation;
         CheckUpdateButton.IsEnabled = false;
         try
         {
             var service = new ReleaseUpdateService();
             _ = Task.Run(() => ReleaseUpdateService.CleanUpStaleDownloads(TimeSpan.FromDays(1)));
             SetStatus("正在检查更新…");
-            var check = await service.CheckForUpdateAsync(AboutVersion.Text);
+            var check = await service.CheckForUpdateAsync(AboutVersion.Text, cancellation.Token);
+            if (_disposed || cancellation.IsCancellationRequested) return;
             if (!check.IsUpdateAvailable) { SetStatus("当前已是最新版本。"); return; }
-            var downloadDialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = Localize("发现新版本") + " " + check.Release.Version,
-                Content = Localize("有新的正式版可用。是否下载安装程序？"),
-                PrimaryButtonText = Localize("下载"), CloseButtonText = Localize("取消"),
-                DefaultButton = ContentDialogButton.Close
-            };
-            if (await downloadDialog.ShowAsync() != ContentDialogResult.Primary) return;
+            if (!await ConfirmAsync(Localize("发现新版本") + " " + check.Release.Version,
+                    Localize("有新的正式版可用。是否下载安装程序？"), Localize("下载"), "取消")) return;
             if (HasUnsavedChanges() || _busy) { SetStatus("请先保存未完成的设置。", true); return; }
             SetStatus("正在下载安装程序…");
-            var download = await service.DownloadInstallerAsync(check.Release);
+            var download = await service.DownloadInstallerAsync(check.Release, cancellationToken: cancellation.Token);
             var installerStarted = false;
             try
             {
+                if (_disposed || cancellation.IsCancellationRequested) return;
                 SetStatus("安装程序已下载。");
                 if (HasUnsavedChanges() || _busy) { SetStatus("请先保存未完成的设置。", true); return; }
-                var installDialog = new ContentDialog
-                {
-                    XamlRoot = XamlRoot,
-                    Title = Localize("安装更新？"),
-                    Content = Localize("下载完成。应用将退出，安装程序可能请求管理员权限。安装包未签名，请确认来源后继续。"),
-                    PrimaryButtonText = Localize("安装"), CloseButtonText = Localize("取消"),
-                    DefaultButton = ContentDialogButton.Close
-                };
-                if (await installDialog.ShowAsync() != ContentDialogResult.Primary) return;
+                if (!await ConfirmAsync(Localize("安装更新？"),
+                    Localize("下载完成。应用将退出，安装程序可能请求管理员权限。安装包未签名，请确认来源后继续。"), Localize("安装"), "取消")) return;
                 if (HasUnsavedChanges() || _busy) { SetStatus("请先保存未完成的设置。", true); return; }
                 try
                 {
@@ -189,8 +197,14 @@ public sealed partial class SettingsPage : Page
                 if (!installerStarted) ReleaseUpdateService.DeleteDownload(download);
             }
         }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception) { SetStatus("无法检查或下载更新，请检查网络后重试。", true); }
-        finally { CheckUpdateButton.IsEnabled = true; }
+        finally
+        {
+            if (ReferenceEquals(_updateCancellation, cancellation)) _updateCancellation = null;
+            cancellation.Dispose();
+            if (!_disposed) CheckUpdateButton.IsEnabled = true;
+        }
     }
 
     private void RefreshStartup()
@@ -199,8 +213,8 @@ public sealed partial class SettingsPage : Page
         try
         {
             var enabled = StartupRegistration.IsEnabled(out var silent);
-            StartupToggle.IsOn = enabled;
-            StartupSilentToggle.IsOn = silent;
+            StartupToggle.IsChecked = enabled;
+            StartupSilentToggle.IsChecked = silent;
             StartupToggle.IsEnabled = true;
             StartupSilentToggle.IsEnabled = enabled;
         }
@@ -218,7 +232,7 @@ public sealed partial class SettingsPage : Page
         if (_updatingStartup) return;
         try
         {
-            StartupRegistration.SetEnabled(StartupToggle.IsOn, StartupSilentToggle.IsOn);
+            StartupRegistration.SetEnabled(StartupToggle.IsChecked == true, StartupSilentToggle.IsChecked == true);
             RefreshStartup();
         }
         catch (Exception)
@@ -236,8 +250,8 @@ public sealed partial class SettingsPage : Page
         if (_updatingApplicationSettings || AppLanguageBox?.SelectedItem is not ComboBoxItem language || AppThemeBox?.SelectedItem is not ComboBoxItem theme || NotificationsToggle is null || VerifyReplacementToggle is null) return;
         var languageValue = (string)language.Tag;
         var themeValue = (string)theme.Tag;
-        var notificationsEnabled = NotificationsToggle.IsOn;
-        var verifyReplacement = VerifyReplacementToggle.IsOn;
+        var notificationsEnabled = NotificationsToggle.IsChecked == true;
+        var verifyReplacement = VerifyReplacementToggle.IsChecked == true;
         ApplyApplicationSettings(languageValue, themeValue, notificationsEnabled, verifyReplacement);
         ApplicationSettingsChanged?.Invoke(languageValue, themeValue, notificationsEnabled, verifyReplacement);
     }
@@ -247,59 +261,47 @@ public sealed partial class SettingsPage : Page
         if (node is null) return;
         void Add(string? value, Action<string> setter)
         {
-            if (!string.IsNullOrEmpty(value) && UiLocalization.English.ContainsKey(value)) _localizedProperties.Add((setter, value));
+            if (!string.IsNullOrEmpty(value) && UiLocalization.English.ContainsKey(value))
+                _localizedProperties.Add((setter, value));
         }
         if (node is DependencyObject dependency)
         {
+            var toolTip = ToolTipService.GetToolTip(dependency) as string;
+            Add(toolTip, value => ToolTipService.SetToolTip(dependency, value));
             Add(AutomationProperties.GetName(dependency), value => AutomationProperties.SetName(dependency, value));
             Add(AutomationProperties.GetHelpText(dependency), value => AutomationProperties.SetHelpText(dependency, value));
         }
-        switch (node)
+        if (node is HeaderedContentControl headered && headered.Header is string header)
+            Add(header, value => headered.Header = value);
+        if (node is TextBlock text)
         {
-            case NavigationView navigation:
-                foreach (var item in navigation.MenuItems) CaptureLocalizedProperties(item);
-                CaptureLocalizedProperties(navigation.Content);
-                break;
-            case TextBlock text: Add(text.Text, value => text.Text = value); break;
-            case TextBox box:
-                Add(box.Header as string, value => box.Header = value);
-                Add(box.PlaceholderText, value => box.PlaceholderText = value);
-                break;
-            case PasswordBox box:
-                Add(box.Header as string, value => box.Header = value);
-                Add(box.PlaceholderText, value => box.PlaceholderText = value);
-                break;
-            case ComboBox combo:
-                Add(combo.Header as string, value => combo.Header = value);
-                foreach (var item in combo.Items) CaptureLocalizedProperties(item);
-                break;
-            case ToggleSwitch toggle:
-                Add(toggle.Header as string, value => toggle.Header = value);
-                Add(toggle.OnContent as string, value => toggle.OnContent = value);
-                Add(toggle.OffContent as string, value => toggle.OffContent = value);
-                break;
-            case Expander expander:
-                Add(expander.Header as string, value => expander.Header = value);
-                CaptureLocalizedProperties(expander.Content);
-                break;
-            case InfoBar: break; // Status is refreshed from its original message separately.
-            case ScrollViewer scroll: CaptureLocalizedProperties(scroll.Content); break;
-            case ContentControl content:
-                if (content.Content is string label) Add(label, value => content.Content = value);
-                else CaptureLocalizedProperties(content.Content);
-                break;
-            case Panel panel:
-                foreach (var child in panel.Children) CaptureLocalizedProperties(child);
-                break;
-            case Border border: CaptureLocalizedProperties(border.Child); break;
+            if (text.Inlines.Count == 0) Add(text.Text, value => text.Text = value);
+            else foreach (var inline in text.Inlines) CaptureLocalizedInline(inline, Add);
         }
+        if (node is ContentControl control && control.Content is string label)
+            Add(label, value => control.Content = value);
+        if (node is ComboBox combo)
+            foreach (var item in combo.Items) CaptureLocalizedProperties(item);
+        if (node is Panel panel)
+            foreach (var child in panel.Children) CaptureLocalizedProperties(child);
+        if (node is Decorator decorator) CaptureLocalizedProperties(decorator.Child);
+        if (node is ContentControl content && content.Content is not string)
+            CaptureLocalizedProperties(content.Content);
+        if (node is ItemsControl items && node is not ComboBox)
+            foreach (var item in items.Items) CaptureLocalizedProperties(item);
+    }
+
+    private static void CaptureLocalizedInline(Inline inline, Action<string?, Action<string>> add)
+    {
+        if (inline is Run run) add(run.Text, value => run.Text = value);
+        else if (inline is Span span)
+            foreach (var child in span.Inlines) CaptureLocalizedInline(child, add);
     }
 
     private void RefreshLanguage()
     {
         foreach (var (set, original) in _localizedProperties) set(Localize(original));
-        StatusBar.Title = Localize(_statusWasSet ? (StatusBar.Severity == InfoBarSeverity.Error ? "需要注意" : "状态") : "准备就绪");
-        StatusBar.Message = Localize(_statusMessage);
+        StatusText.Text = Localize(_statusMessage);
         if (!_loadingSettings) UpdateProtocolFields();
         RenderHistory();
     }
@@ -322,42 +324,100 @@ public sealed partial class SettingsPage : Page
     public Func<Task<SettingsActionResult>>? ClearHistoryAsync { get; set; }
     public Func<Task<SettingsActionResult>>? ClearCacheAsync { get; set; }
 
-    public SettingsPage()
+    public SettingsPage() : this(null) { }
+
+    internal SettingsPage(Func<bool>? systemIsDark, Action<string>? reportMissingLocalization = null)
     {
+        _reportMissingLocalization = reportMissingLocalization ?? ReportMissingLocalization;
         InitializeComponent();
+        _themeResources = new ThemeResources(Application.Current.Dispatcher, Application.Current.Resources,
+            systemIsDark, observeSystemEvents: systemIsDark is null,
+            isHighContrast: systemIsDark is null ? null : static () => false);
         CaptureLocalizedProperties(Content);
         var version = typeof(SettingsPage).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         AboutVersion.Text = version?.Split('+')[0] ?? typeof(SettingsPage).Assembly.GetName().Version?.ToString() ?? "—";
         SelectionHotkeyBox.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(Hotkey_KeyDown), true);
         WholeHotkeyBox.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(Hotkey_KeyDown), true);
-        Navigation.SelectionChanged += Navigation_SelectionChanged;
+        SelectionHotkeyBox.GotKeyboardFocus += ShortcutFocusChanged;
+        SelectionHotkeyBox.LostKeyboardFocus += ShortcutFocusChanged;
+        WholeHotkeyBox.GotKeyboardFocus += ShortcutFocusChanged;
+        WholeHotkeyBox.LostKeyboardFocus += ShortcutFocusChanged;
+        IsVisibleChanged += Page_IsVisibleChanged;
+        Loaded += Page_Loaded;
+        Unloaded += Page_Unloaded;
         Navigation.SelectedItem = ServiceNavigation;
-        ShowPage("service");
+        ServiceActions.Visibility = Visibility.Visible;
         ApplyApplicationSettingsCore("zh-CN", "System", true, true, false);
         TimeoutBox.Text = "30";
     }
 
-    private void Navigation_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    private void Page_Loaded(object sender, RoutedEventArgs e)
     {
-        if (args.SelectedItem is NavigationViewItem item && item.Tag is string page)
+        if (_disposed) return;
+        var window = Window.GetWindow(this);
+        if (ReferenceEquals(window, _ownerWindow)) return;
+        DetachOwnerWindow();
+        if (window is null) return;
+        _ownerWindow = window;
+        _ownerWindow.Activated += OwnerWindow_Activated;
+        _ownerWindow.Deactivated += OwnerWindow_Deactivated;
+        _ownerWindow.Closed += OwnerWindow_Closed;
+        NotifyShortcutRecordingState();
+    }
+
+    private void Page_Unloaded(object sender, RoutedEventArgs e)
+    {
+        CancelShortcutRecording();
+        DetachOwnerWindow();
+    }
+
+    private void DetachOwnerWindow()
+    {
+        if (_ownerWindow is null) return;
+        _ownerWindow.Activated -= OwnerWindow_Activated;
+        _ownerWindow.Deactivated -= OwnerWindow_Deactivated;
+        _ownerWindow.Closed -= OwnerWindow_Closed;
+        _ownerWindow = null;
+    }
+
+    private void OwnerWindow_Activated(object? sender, EventArgs e) => NotifyShortcutRecordingState();
+    private void OwnerWindow_Deactivated(object? sender, EventArgs e) => CancelShortcutRecording();
+    private void OwnerWindow_Closed(object? sender, EventArgs e) => CancelShortcutRecording();
+
+    private void CancelShortcutRecording()
+    {
+        try
         {
-            ShowPage(page);
+            if (SelectionHotkeyBox.IsKeyboardFocusWithin || WholeHotkeyBox.IsKeyboardFocusWithin)
+                Keyboard.ClearFocus();
+        }
+        catch (InvalidOperationException) { }
+        ShortcutRecordingChanged?.Invoke(false);
+    }
+
+    private void ServiceDetails_SizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        if (CredentialsCard is null) return;
+        var sideBySide = args.NewSize.Width >= 600;
+        if (Grid.GetColumn(CredentialsCard) == (sideBySide ? 1 : 0)) return;
+        ServiceDetailsGrid.ColumnDefinitions[0].Width = new GridLength(sideBySide ? 3 : 1, GridUnitType.Star);
+        ServiceDetailsGrid.ColumnDefinitions[1].Width = sideBySide ? new GridLength(2, GridUnitType.Star) : new GridLength(0);
+        Grid.SetColumn(CredentialsCard, sideBySide ? 1 : 0);
+        Grid.SetRow(CredentialsCard, sideBySide ? 0 : 1);
+        CredentialsCard.Margin = sideBySide ? new Thickness(16, 0, 0, 0) : new Thickness(0, 16, 0, 0);
+    }
+
+    private void Navigation_SelectionChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (Navigation.SelectedItem is TabItem item && item.Tag is string page)
+        {
             if (page == "app") RefreshStartup();
             if (page == "history") _ = RefreshHistoryAsync();
             else { _historyGeneration++; _historyRefreshPending = false; }
+            ServiceActions.Visibility = page is "service" or "translation" ? Visibility.Visible : Visibility.Collapsed;
+            if (page != "translation") CancelShortcutRecording();
+            else NotifyShortcutRecordingState();
         }
-    }
-
-    private void ShowPage(string page)
-    {
-        ServiceCard.Visibility = page == "service" ? Visibility.Visible : Visibility.Collapsed;
-        TranslationPage.Visibility = page == "translation" ? Visibility.Visible : Visibility.Collapsed;
-        ResultPage.Visibility = page == "result" ? Visibility.Visible : Visibility.Collapsed;
-        HistoryPage.Visibility = page == "history" ? Visibility.Visible : Visibility.Collapsed;
-        AppPage.Visibility = page == "app" ? Visibility.Visible : Visibility.Collapsed;
-        AboutPage.Visibility = page == "about" ? Visibility.Visible : Visibility.Collapsed;
-        ServiceActions.Visibility = page is "service" or "translation" ? Visibility.Visible : Visibility.Collapsed;
-        PageScroll.ChangeView(null, 0, null);
     }
 
     public void ShowResultPage() => Navigation.SelectedItem = ResultNavigation;
@@ -400,17 +460,28 @@ public sealed partial class SettingsPage : Page
         HistoryEmptyText.Visibility = _visibleHistory.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         foreach (var item in _visibleHistory)
         {
-            var panel = new StackPanel { Spacing = 6 };
-            panel.Children.Add(new TextBlock { Text = item.CreatedAt.ToLocalTime().ToString("g") });
+            var panel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            panel.Children.Add(new TextBlock
+            {
+                Text = item.CreatedAt.ToLocalTime().ToString("g"),
+                Style = (Style)FindResource("MutedText"),
+                Margin = new Thickness(0, 0, 0, 10)
+            });
             panel.Children.Add(new TextBlock { Text = Localize("原文") + "：" + HistoryPreview(item.SourceText), TextWrapping = TextWrapping.Wrap });
             panel.Children.Add(new TextBlock { Text = Localize("译文") + "：" + HistoryPreview(item.TranslatedText), TextWrapping = TextWrapping.Wrap });
-            var copy = new Button { Content = Localize("复制译文"), IsEnabled = !string.IsNullOrEmpty(item.TranslatedText) };
+            var copy = new Button
+            {
+                Content = Localize("复制译文"),
+                IsEnabled = !string.IsNullOrEmpty(item.TranslatedText),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 12, 0, 0)
+            };
             copy.Click += (_, _) => CopyHistory(item.TranslatedText);
             panel.Children.Add(copy);
             HistoryItems.Children.Add(new Border
             {
-                Padding = new Thickness(12),
-                CornerRadius = new CornerRadius(6),
+                Style = (Style)FindResource("Card"),
+                Margin = new Thickness(0, 0, 0, 12),
                 Child = panel
             });
         }
@@ -428,9 +499,7 @@ public sealed partial class SettingsPage : Page
     {
         try
         {
-            var data = new DataPackage();
-            data.SetText(text);
-            Clipboard.SetContent(data);
+            Clipboard.SetText(text);
             SetStatus("译文已复制到剪贴板。");
         }
         catch (Exception) { SetStatus("无法复制译文，请重试。", true); }
@@ -438,6 +507,7 @@ public sealed partial class SettingsPage : Page
 
     private void SetHistoryBusy(bool busy)
     {
+        if (_disposed) return;
         _historyBusy = busy;
         RefreshHistoryButton.IsEnabled = !busy;
         ClearHistoryButton.IsEnabled = !busy;
@@ -456,16 +526,8 @@ public sealed partial class SettingsPage : Page
         SetHistoryBusy(true);
         try
         {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = Localize(history ? "清空历史记录？" : "清空翻译缓存？"),
-                Content = Localize(history ? "这会删除所有历史记录，不会清空翻译缓存。" : "这会清空翻译缓存，不会删除历史记录。"),
-                PrimaryButtonText = Localize("清空"),
-                CloseButtonText = Localize("取消"),
-                DefaultButton = ContentDialogButton.Close
-            };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            if (!await ConfirmAsync(Localize(history ? "清空历史记录？" : "清空翻译缓存？"),
+                    Localize(history ? "这会删除所有历史记录，不会清空翻译缓存。" : "这会清空翻译缓存，不会删除历史记录。"), "清空", "取消")) return;
             var result = await action();
             if (result.Success && history)
             {
@@ -673,10 +735,14 @@ public sealed partial class SettingsPage : Page
         var secondary = NeedsSecondary(protocol);
         var qwen = protocol == "QwenMt";
         AdvancedSettings.Visibility = IsAdvancedProtocol(protocol) ? Visibility.Visible : Visibility.Collapsed;
+        ModelLabel.Visibility = machine ? Visibility.Collapsed : Visibility.Visible;
         ModelBox.Visibility = machine ? Visibility.Collapsed : Visibility.Visible;
+        QwenModelLabel.Visibility = qwen ? Visibility.Visible : Visibility.Collapsed;
         QwenModelBox.Visibility = qwen ? Visibility.Visible : Visibility.Collapsed;
+        QwenRegionLabel.Visibility = qwen ? Visibility.Visible : Visibility.Collapsed;
         QwenRegionBox.Visibility = qwen ? Visibility.Visible : Visibility.Collapsed;
         QwenRegionHint.Visibility = qwen ? Visibility.Visible : Visibility.Collapsed;
+        StyleLabel.Visibility = machine ? Visibility.Collapsed : Visibility.Visible;
         StyleBox.Visibility = machine ? Visibility.Collapsed : Visibility.Visible;
         MachineStyleHint.Visibility = machine ? Visibility.Visible : Visibility.Collapsed;
         MachineStyleHint.Text = Localize(protocol == "AlibabaTranslate"
@@ -684,18 +750,24 @@ public sealed partial class SettingsPage : Page
             : "机器翻译不使用翻译风格设置。");
         SourceLanguageBox.Visibility = machine ? Visibility.Collapsed : Visibility.Visible;
         MachineSourceLanguageBox.Visibility = machine ? Visibility.Visible : Visibility.Collapsed;
+        SecondaryKeyLabel.Visibility = secondary ? Visibility.Visible : Visibility.Collapsed;
         SecondaryKeyBox.Visibility = secondary ? Visibility.Visible : Visibility.Collapsed;
         SecondaryKeyHint.Visibility = secondary ? Visibility.Visible : Visibility.Collapsed;
-        ApiKeyBox.Header = Localize(protocol switch
+        ApiKeyLabel.Text = Localize(protocol switch
         {
             "AlibabaTranslate" => "AccessKey ID",
             "BaiduTranslate" => "APP ID",
             "YoudaoTranslate" => "应用 ID",
             _ => "API Key"
         });
-        SecondaryKeyBox.Header = Localize(protocol == "AlibabaTranslate" ? "AccessKey Secret" : "应用密钥");
-        BaseUrlBox.PlaceholderText = Localize(protocol == "DeepLTranslate" ? "留空使用 DeepL 免费版地址；付费版请输入官方地址" : "留空使用官方默认地址");
-        UpdateKeyHint();
+        SecondaryKeyLabel.Text = Localize(protocol == "AlibabaTranslate" ? "AccessKey Secret" : "应用密钥");
+        ApiKeyHint.Text = Localize(protocol switch
+        {
+            "AlibabaTranslate" => "API Key 与地域须一致；也可使用业务空间专属 Base URL。",
+            _ when CanUseSavedCredential && _hasSavedApiKey => "已保存凭据；留空可继续使用，输入新值可替换。",
+            _ => "凭据会在保存时交由应用安全存储。"
+        });
+        SecondaryKeyHint.Text = Localize(CanUseSavedCredential && _hasSavedSecondaryCredential ? "已保存密钥；留空可继续使用，输入新值可替换。" : "密钥会在保存时交由应用安全存储。");
     }
 
     private string SelectedTargetLanguage => (TargetLanguageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? string.Empty;
@@ -722,16 +794,18 @@ public sealed partial class SettingsPage : Page
 
     public void SetStatus(string message, bool isError = false)
     {
-        _statusWasSet = true;
+        if (_disposed) return;
         _statusMessage = message;
-        StatusBar.Severity = isError ? InfoBarSeverity.Error : InfoBarSeverity.Informational;
-        StatusBar.Title = Localize(isError ? "需要注意" : "状态");
-        StatusBar.Message = Localize(message);
-        StatusBar.IsOpen = true;
+        StatusText.Text = Localize(message);
+        StatusBar.SetResourceReference(Border.BorderBrushProperty, isError ? "ErrorBrush" : "BorderBrush");
+        StatusBar.SetResourceReference(Border.BackgroundProperty, isError ? "ErrorSurfaceBrush" : "StatusBrush");
+        StatusText.SetResourceReference(TextBlock.ForegroundProperty, isError ? "ErrorBrush" : "SecondaryTextBrush");
+        StatusIcon.Visibility = isError ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public void SetResult(string? text)
     {
+        if (_disposed) return;
         ResultBox.Text = text ?? string.Empty;
         CopyButton.IsEnabled = !string.IsNullOrEmpty(text);
         ApplyButton.IsEnabled = !_applyingResult && !string.IsNullOrEmpty(text);
@@ -739,6 +813,7 @@ public sealed partial class SettingsPage : Page
 
     public void SetApplyAvailable(bool available)
     {
+        if (_disposed) return;
         ApplyButton.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
         ApplyButton.IsEnabled = available && !_applyingResult && !string.IsNullOrEmpty(ResultBox.Text);
     }
@@ -782,6 +857,7 @@ public sealed partial class SettingsPage : Page
         try
         {
             var result = await action(form!);
+            if (_disposed) return;
             if (saving && result.Success)
             {
                 _loadedProtocol = form!.Protocol;
@@ -813,6 +889,7 @@ public sealed partial class SettingsPage : Page
 
     private void SetBusy(bool busy)
     {
+        if (_disposed) return;
         _busy = busy;
         ProfilesBox.IsEnabled = !busy;
         AddProfileButton.IsEnabled = !busy;
@@ -835,7 +912,7 @@ public sealed partial class SettingsPage : Page
         AdvancedSettings.IsEnabled = !busy;
         SaveButton.IsEnabled = !busy;
         TestButton.IsEnabled = !busy;
-        BusyIndicator.IsActive = busy;
+        BusyIndicator.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void Profiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -888,16 +965,7 @@ public sealed partial class SettingsPage : Page
         {
             if (!await ConfirmDiscardAsync()) return;
             if (DeleteProfileRequested is null) { SetStatus("删除服务尚未连接。", true); return; }
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = Localize("删除服务？"),
-                Content = Localize("此操作将删除当前服务配置及其保存的密钥。"),
-                PrimaryButtonText = Localize("删除"),
-                CloseButtonText = Localize("取消"),
-                DefaultButton = ContentDialogButton.Close
-            };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            if (!await ConfirmAsync("删除服务？", "此操作将删除当前服务配置及其保存的密钥。", "删除", "取消")) return;
             var result = await DeleteProfileRequested(_selectedProfileId);
             SetStatus(result.Message, !result.Success);
         }
@@ -905,19 +973,59 @@ public sealed partial class SettingsPage : Page
         finally { SetBusy(false); }
     }
 
+    private Task<bool> ConfirmAsync(string title, string message, string acceptText, string cancelText)
+    {
+        var owner = Window.GetWindow(this);
+        if (owner is null || _disposed || owner.Dispatcher.HasShutdownStarted) return Task.FromResult(false);
+        var content = BuildConfirmationContent(Localize(message), Localize(acceptText), Localize(cancelText), out var accept, out var cancel);
+        var dialog = new Window
+        {
+            Owner = owner,
+            Title = Localize(title),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            ShowInTaskbar = false,
+            FontFamily = FontFamily,
+            FontSize = FontSize,
+            MinWidth = 360,
+            MaxWidth = 560,
+            Content = content
+        };
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _activeDialogs.Add(dialog);
+        accept.Click += (_, _) => { completion.TrySetResult(true); dialog.Close(); };
+        cancel.Click += (_, _) => { completion.TrySetResult(false); dialog.Close(); };
+        dialog.Closed += (_, _) =>
+        {
+            _activeDialogs.Remove(dialog);
+            if (!_disposed && !owner.Dispatcher.HasShutdownStarted) owner.IsEnabled = true;
+            completion.TrySetResult(false);
+        };
+        owner.IsEnabled = false;
+        dialog.Show();
+        return completion.Task;
+    }
+
+    private static Border BuildConfirmationContent(string message, string acceptText, string cancelText, out Button accept, out Button cancel)
+    {
+        var panel = new StackPanel { Margin = new Thickness(24), MinWidth = 320, MaxWidth = 480 };
+        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 24) });
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        cancel = new Button { Content = cancelText, IsCancel = true, Margin = new Thickness(0, 0, 10, 0) };
+        accept = new Button { Content = acceptText, IsDefault = true, Style = (Style)Application.Current.FindResource("PrimaryButton") };
+        actions.Children.Add(cancel);
+        actions.Children.Add(accept);
+        panel.Children.Add(actions);
+        var border = new Border { Child = panel };
+        border.SetResourceReference(Border.BackgroundProperty, "SurfaceBrush");
+        return border;
+    }
+
     private async Task<bool> ConfirmDiscardAsync()
     {
         if (!HasUnsavedChanges()) return true;
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localize("放弃未保存的更改？"),
-            Content = Localize("切换或修改服务列表会放弃当前页面未保存的设置和密钥输入。"),
-            PrimaryButtonText = Localize("放弃更改"),
-            CloseButtonText = Localize("返回编辑"),
-            DefaultButton = ContentDialogButton.Close
-        };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        return await ConfirmAsync("放弃未保存的更改？", "切换或修改服务列表会放弃当前页面未保存的设置和密钥输入。", "放弃更改", "返回编辑");
     }
 
     private bool TryGetForm(out SettingsForm? form, out string error)
@@ -1004,10 +1112,11 @@ public sealed partial class SettingsPage : Page
 
     private static string? Optional(string value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    // The controller must also check that this window is foreground before forwarding a registered shortcut.
-    private TextBox? RecordingHotkeyBox => TranslationPage.Visibility == Visibility.Visible && !_busy
-        ? SelectionHotkeyBox.FocusState != FocusState.Unfocused ? SelectionHotkeyBox
-            : WholeHotkeyBox.FocusState != FocusState.Unfocused ? WholeHotkeyBox : null
+    // The controller also checks foreground-window identity before forwarding a registered shortcut.
+    private TextBox? RecordingHotkeyBox => IsVisible && _ownerWindow?.IsActive == true &&
+        ReferenceEquals(Navigation.SelectedItem, TranslationNavigation) && !_busy
+        ? SelectionHotkeyBox.IsKeyboardFocusWithin ? SelectionHotkeyBox
+            : WholeHotkeyBox.IsKeyboardFocusWithin ? WholeHotkeyBox : null
         : null;
 
     public bool IsRecordingShortcut => RecordingHotkeyBox is not null;
@@ -1021,41 +1130,36 @@ public sealed partial class SettingsPage : Page
         return true;
     }
 
-    private static bool IsKeyDown(VirtualKey key) =>
-        (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
-
-    private void Hotkey_KeyDown(object sender, KeyRoutedEventArgs e)
+    private void Hotkey_KeyDown(object sender, KeyEventArgs e)
     {
         if (sender is not TextBox box || RecordingHotkeyBox != box) return;
-        var key = e.OriginalKey;
-        var ctrl = IsKeyDown(VirtualKey.Control);
-        var alt = IsKeyDown(VirtualKey.Menu);
-        var shift = IsKeyDown(VirtualKey.Shift);
-        var win = IsKeyDown(VirtualKey.LeftWindows) || IsKeyDown(VirtualKey.RightWindows);
-        // Preserve normal Tab and Shift+Tab navigation.
-        if (key == VirtualKey.Tab && !ctrl && !alt && !win) return;
-        e.Handled = true;
-        if (key is VirtualKey.Control or VirtualKey.LeftControl or VirtualKey.RightControl or
-            VirtualKey.Menu or VirtualKey.LeftMenu or VirtualKey.RightMenu or
-            VirtualKey.Shift or VirtualKey.LeftShift or VirtualKey.RightShift or
-            VirtualKey.LeftWindows or VirtualKey.RightWindows) return;
-
-        var code = (int)key;
-        var keyName = code is >= 0x41 and <= 0x5A or >= 0x30 and <= 0x39
-            ? ((char)code).ToString()
-            : code is >= 0x70 and <= 0x87 ? $"F{code - 0x6F}" : string.Empty;
-        var parts = new List<string>();
-        if (ctrl) parts.Add("Ctrl");
-        if (alt) parts.Add("Alt");
-        if (shift) parts.Add("Shift");
-        if (win) parts.Add("Win");
-        parts.Add(keyName);
-        if (!TryNormalizeHotkey(string.Join("+", parts), out var normalized))
+        try
         {
-            SetStatus("快捷键须包含 Ctrl、Alt 或 Shift 和一个字母、数字或 F1–F24 功能键；F12 及 Win 组合不可用。", true);
-            return;
+            var result = ShortcutRecorder.ProcessKey(e.Key, Keyboard.Modifiers, e.SystemKey, e.IsRepeat);
+            if (result.Status == ShortcutRecordingStatus.Ignored) { e.Handled = true; return; }
+            if (result.Status == ShortcutRecordingStatus.Navigate) return;
+            e.Handled = true;
+            if (result.Status == ShortcutRecordingStatus.Cancelled)
+            {
+                CancelShortcutRecording();
+                return;
+            }
+            var parts = new List<string>();
+            if ((result.Modifiers & 2) != 0) parts.Add("Ctrl");
+            if ((result.Modifiers & 1) != 0) parts.Add("Alt");
+            if ((result.Modifiers & 4) != 0) parts.Add("Shift");
+            var code = (int)result.VirtualKey;
+            var keyName = code is >= 0x41 and <= 0x5A or >= 0x30 and <= 0x39
+                ? ((char)code).ToString() : $"F{code - 0x6F}";
+            parts.Add(keyName);
+            SetRecordedHotkey(box, string.Join("+", parts));
         }
-        SetRecordedHotkey(box, normalized);
+        catch (Exception)
+        {
+            e.Handled = true;
+            CancelShortcutRecording();
+            SetStatus("快捷键录制失败，请重新聚焦快捷键框。", true);
+        }
     }
 
     private void SetRecordedHotkey(TextBox box, string normalized)
@@ -1068,6 +1172,23 @@ public sealed partial class SettingsPage : Page
         }
         box.Text = normalized;
         SetStatus("快捷键已录制；保存设置后生效。");
+    }
+
+    private void Page_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is false) CancelShortcutRecording();
+        else NotifyShortcutRecordingState();
+    }
+
+    private void ShortcutFocusChanged(object sender, KeyboardFocusChangedEventArgs e) => NotifyShortcutRecordingState();
+
+    private void NotifyShortcutRecordingState()
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed) ShortcutRecordingChanged?.Invoke(IsRecordingShortcut);
+        }, DispatcherPriority.Input);
     }
 
     private static bool TryNormalizeHotkey(string text, out string normalized)
@@ -1113,6 +1234,7 @@ public sealed partial class SettingsPage : Page
         try
         {
             var result = await action(text);
+            if (_disposed) return;
             SetStatus(result.Message, !result.Success);
         }
         catch (Exception)
@@ -1121,9 +1243,37 @@ public sealed partial class SettingsPage : Page
         }
         finally
         {
-            _applyingResult = false;
-            ApplyButton.IsEnabled = !string.IsNullOrEmpty(ResultBox.Text);
+            if (!_disposed)
+            {
+                _applyingResult = false;
+                ApplyButton.IsEnabled = !string.IsNullOrEmpty(ResultBox.Text);
+            }
         }
+    }
+
+    public void Cleanup()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _historyGeneration++;
+        var updateCancellation = _updateCancellation;
+        _updateCancellation = null;
+        try { updateCancellation?.Cancel(); } catch (AggregateException) { }
+        ShortcutRecordingChanged?.Invoke(false);
+        IsVisibleChanged -= Page_IsVisibleChanged;
+        Loaded -= Page_Loaded;
+        Unloaded -= Page_Unloaded;
+        SelectionHotkeyBox.GotKeyboardFocus -= ShortcutFocusChanged;
+        SelectionHotkeyBox.LostKeyboardFocus -= ShortcutFocusChanged;
+        WholeHotkeyBox.GotKeyboardFocus -= ShortcutFocusChanged;
+        WholeHotkeyBox.LostKeyboardFocus -= ShortcutFocusChanged;
+        DetachOwnerWindow();
+        foreach (var dialog in _activeDialogs.ToArray())
+            try { dialog.Close(); } catch (InvalidOperationException) { }
+        _activeDialogs.Clear();
+        _themeResources.Dispose();
+        ShortcutRecordingChanged = null;
+        ApplicationSettingsChanged = null;
     }
 
     private void Copy_Click(object sender, RoutedEventArgs e)
@@ -1131,9 +1281,7 @@ public sealed partial class SettingsPage : Page
         if (string.IsNullOrEmpty(ResultBox.Text)) return;
         try
         {
-            var data = new DataPackage();
-            data.SetText(ResultBox.Text);
-            Clipboard.SetContent(data);
+            Clipboard.SetText(ResultBox.Text);
             SetStatus("结果已复制到剪贴板。");
             ResultCopied?.Invoke(ResultBox.Text);
         }

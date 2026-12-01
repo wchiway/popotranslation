@@ -1,8 +1,9 @@
 using System;
-using System.Threading;
+using System.ComponentModel;
+using System.IO;
 using System.Threading.Tasks;
-using Microsoft.UI.Windowing;
-using Microsoft.UI.Xaml;
+using System.Windows;
+using System.Windows.Media.Imaging;
 using popotranslation.Services;
 using PopoTranslation.Windows.Diagnostics;
 
@@ -11,71 +12,68 @@ namespace popotranslation;
 public sealed partial class MainWindow : Window
 {
     private readonly ApplicationController _controller;
+    private readonly WpfUiDispatcher _uiDispatcher;
+    private readonly Action _exit;
+    private Task? _initialization;
     private bool _exiting;
 
-    public MainWindow(bool startSilently = false)
+    public MainWindow(Action exit)
     {
         InitializeComponent();
-        var iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "PopoTranslation.ico");
+        _exit = exit;
+        Width = Math.Max(MinWidth, Math.Min(1180, SystemParameters.WorkArea.Width - 96));
+        Height = Math.Max(MinHeight, Math.Min(900, SystemParameters.WorkArea.Height - 96));
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "PopoTranslation.ico");
         try
         {
-            if (System.IO.File.Exists(iconPath)) AppWindow.SetIcon(iconPath);
+            if (File.Exists(iconPath)) Icon = BitmapFrame.Create(new Uri(iconPath));
         }
-        catch (Exception)
-        {
-            // Keep the default window icon if the optional runtime icon cannot be loaded.
-        }
-        ResizeForContent();
-        AppWindow.Closing += OnClosing;
-        Settings.ExitForUpdate = ExitApplication;
-        _controller = new ApplicationController(Settings, DispatcherQueue, ShowSettings, ExitApplication, iconPath);
-        _ = InitializeControllerAsync(startSilently).ContinueWith(
-            task => DiagnosticLog.Write($"event=initialize-failed type={task.Exception?.InnerException?.GetType().Name ?? "unknown"}"),
-            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        catch (Exception) { /* Keep the embedded icon if the runtime icon is unavailable. */ }
+        _uiDispatcher = new WpfUiDispatcher(Dispatcher);
+        _controller = new ApplicationController(Settings, _uiDispatcher, ShowSettings, exit, iconPath);
+        Settings.ExitForUpdate = exit;
+        Closing += OnClosing;
+        Closed += OnClosed;
     }
 
-    private async Task InitializeControllerAsync(bool startSilently)
-    {
-        try { await _controller.InitializeAsync(); }
-        finally
-        {
-            if (startSilently && !_exiting && !_controller.CanHide) ShowSettings();
-        }
-    }
+    internal bool CanHide => _controller.CanHide;
 
-    private void ResizeForContent()
-    {
-        var display = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
-        if (display is null) return;
-        var width = Math.Clamp(display.WorkArea.Width - 96, 820, 1180);
-        var height = Math.Clamp(display.WorkArea.Height - 96, 700, 900);
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(width, height));
-    }
+    // Called once after EnsureHandle; hidden startup does not depend on Loaded.
+    internal Task InitializeAsync() => _initialization ??= _controller.InitializeAsync();
 
     public void ShowSettings()
     {
-        AppWindow.Show();
+        if (_exiting || Dispatcher.HasShutdownStarted) return;
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
     }
 
-    private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    private void OnClosing(object? sender, CancelEventArgs args)
     {
         if (_exiting) return;
-        if (!_controller.CanHide)
+        if (_controller.CanHide)
         {
-            _exiting = true;
-            _controller.Dispose();
+            args.Cancel = true;
+            Hide();
             return;
         }
-        args.Cancel = true;
-        sender.Hide();
+        // OnExplicitShutdown must not leave a process without a window or tray.
+        _exit();
     }
 
-    private void ExitApplication()
+    private void OnClosed(object? sender, EventArgs args)
+    {
+        if (!_exiting) _exit();
+    }
+
+    internal void PrepareForExit()
     {
         if (_exiting) return;
         _exiting = true;
-        _controller.Dispose();
-        Close();
+        _uiDispatcher.Stop();
+        Settings.ExitForUpdate = null;
+        try { _controller.Dispose(); }
+        finally { Settings.Cleanup(); }
     }
 }

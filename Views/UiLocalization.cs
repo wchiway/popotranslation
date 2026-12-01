@@ -7,9 +7,12 @@ internal static class UiLocalization
 {
     internal static readonly IReadOnlyDictionary<string, string> English = new Dictionary<string, string>
     {
+        ["服务连接"] = "Connection", ["访问凭据"] = "Credentials", ["语言与风格"] = "Language and style",
+        ["快捷键"] = "Keyboard shortcuts", ["外观与语言"] = "Appearance and language", ["启动与行为"] = "Startup and behavior",
+        ["连续三次空格始终启用。"] = "Triple Space is always enabled.",
         ["检查更新"] = "Check for updates", ["检查 GitHub 最新正式版；下载完成后可启动安装程序。"] = "Check the latest stable release on GitHub and launch its installer after download.",
         ["正在检查更新…"] = "Checking for updates…", ["当前已是最新版本。"] = "You are up to date.", ["发现新版本"] = "Update available", ["下载"] = "Download", ["正在下载安装程序…"] = "Downloading the installer…", ["安装更新？"] = "Install update?", ["下载完成。应用将退出，安装程序可能请求管理员权限。安装包未签名，请确认来源后继续。"] = "The download is complete. The app will close and the installer may request administrator permission. The installer is unsigned; confirm its source before proceeding.", ["安装"] = "Install", ["有新的正式版可用。是否下载安装程序？"] = "A new stable release is available. Download the installer?", ["安装程序已下载。"] = "Installer downloaded.", ["请先保存未完成的设置。"] = "Save any unfinished settings first.", ["无法检查或下载更新，请检查网络后重试。"] = "Could not check or download the update. Check your connection and try again.", ["无法启动安装程序，请重试。"] = "Could not launch the installer. Try again.",
-        ["关于"] = "About", ["Windows 桌面翻译工具"] = "Windows desktop translation tool", ["版本"] = "Version", ["许可证：Apache License 2.0"] = "License: Apache License 2.0", ["项目主页"] = "Project website", ["许可证全文"] = "Full license",
+        ["关于"] = "About", ["Windows 桌面翻译工具"] = "Windows desktop translation tool", ["版本"] = "Version", ["许可证：Apache License 2.0"] = "License: Apache License 2.0", ["项目主页"] = "Project website", ["许可证全文"] = "Full license", ["无法打开项目主页，请重试。"] = "Could not open the project website. Try again.",
         ["开机自启动"] = "Start with Windows", ["登录 Windows 后启动应用。Windows 启动应用设置可能影响此选项；移动程序前请先关闭。"] = "Start the app after signing in to Windows. Windows startup settings may affect this option; turn it off before moving the app.",
         ["静默启动"] = "Start silently", ["登录时仅驻留托盘，不显示设置窗口；手动启动不受影响。"] = "Stay in the tray without showing the settings window at sign-in. Manual launches are unaffected.",
         ["无法读取开机自启动设置。"] = "Could not read the startup setting.", ["无法更改开机自启动设置；请检查 Windows 设置或已有启动项。"] = "Could not change the startup setting. Check Windows settings or an existing startup entry.",
@@ -23,9 +26,9 @@ internal static class UiLocalization
         ["应用设置"] = "App settings", ["界面语言"] = "Display language", ["主题"] = "Theme", ["跟随系统"] = "Use system setting", ["浅色"] = "Light", ["深色"] = "Dark", ["通知"] = "Notifications", ["开启"] = "On", ["关闭"] = "Off",
         ["回填后检测"] = "Check after replacement", ["关闭后跳过回填提交后的确认检查；写入前的安全验证仍然执行。"] = "When off, the confirmation check after submitting a replacement is skipped. Safety checks before writing still run.",
         ["已提交回填，未进行回填后检测；请检查目标输入框。"] = "Replacement was submitted without a confirmation check. Check the target input box.", ["正在处理回填…"] = "Applying replacement…",
-        ["翻译设置"] = "Translation settings", ["更改后立即保存。"] = "Changes are saved immediately.", ["翻译设置和服务配置一起保存。"] = "Translation settings and service configuration are saved together.",
+        ["翻译设置"] = "Translation settings", ["更改后立即保存。"] = "Changes are saved immediately.", ["翻译设置和服务配置一起保存。"] = "Translation settings and service configuration are saved together.", ["翻译设置和服务配置一起保存。默认连续按三次空格，翻译整个输入框。"] = "Translation settings and service configuration are saved together. By default, press Space three times to translate the whole input box.",
         ["翻译"] = "Translation", ["默认连续按三次空格，翻译整个输入框。"] = "By default, press Space three times to translate the whole input box.",
-        ["源语言"] = "Source language", ["源语言，留空自动识别"] = "Source language; leave empty to detect automatically", ["自动识别（留空）"] = "Detect automatically (leave empty)", ["自动识别"] = "Detect automatically",
+        ["源语言"] = "Source language", ["源语言，留空自动识别"] = "Source language; leave empty to detect automatically", ["自动识别（留空）"] = "Detect automatically (leave empty)", ["自动识别"] = "Detect automatically", ["日本語"] = "Japanese",
         ["目标语言"] = "Target language", ["机器翻译不使用翻译风格设置。"] = "Machine translation does not use the translation style.",
         ["机器翻译不使用翻译风格设置；阿里云暂不支持繁體中文。"] = "Machine translation does not use the translation style; Alibaba Cloud does not currently support Traditional Chinese.",
         ["翻译风格（可选）"] = "Translation style (optional)", ["翻译风格"] = "Translation style", ["例如：自然、简洁"] = "For example: natural, concise",
@@ -33,6 +36,7 @@ internal static class UiLocalization
         ["聚焦快捷键框后按下组合：Ctrl、Alt 或 Shift 加字母、数字或 F1–F24（F12 除外）。两个快捷键不能相同。连续三次空格始终启用。"] = "Focus a shortcut field and press Ctrl, Alt, or Shift plus a letter, digit, or F1–F24 (except F12). The two shortcuts must differ. Three consecutive spaces are always enabled.",
         ["聚焦后按下快捷键组合；按 Tab 移动焦点。"] = "Focus this field and press a shortcut. Press Tab to move focus.",
         ["快捷键已录制；保存设置后生效。"] = "Shortcut recorded. Save settings to apply it.",
+        ["快捷键录制失败，请重新聚焦快捷键框。"] = "Could not record the shortcut. Focus the shortcut field and try again.",
         ["使用方式"] = "How to use", ["• 连续三次空格：翻译当前输入框。第三次空格会被拦截，不会写入正文。"] = "• Press Space three times to translate the current input box. The third space is intercepted and is not inserted.",
         ["• QQ、微信、Discord、Telegram：优先使用 UI Automation，无法读取时使用剪贴板兼容读取和回填。"] = "• QQ, WeChat, Discord, Telegram: UI Automation is preferred; clipboard compatibility is used when reading fails.",
         ["• 终端：请先选中文本，再使用选区备用快捷键。终端内容只读取，不会自动替换。"] = "• Terminal: select text first, then use the selection shortcut. Terminal text is read only and is not replaced automatically.",
@@ -125,6 +129,6 @@ internal static class UiLocalization
         ["无法确认目标控件，请手动应用。"] = "Could not confirm the target control. Apply the translation manually.",
         ["焦点、文本、选区或控件能力已变化。"] = "The focus, text, selection, or control capabilities have changed.",
         ["翻译任务已失效。"] = "The translation task is no longer valid.",
-        ["当前版本号无效，必须是 SemVer 格式。"] = "The current version is invalid. It must use SemVer format."
+        ["当前版本号无效，必须是 SemVer 格式。"] = "The current version is invalid. It must use SemVer format.",
     };
 }

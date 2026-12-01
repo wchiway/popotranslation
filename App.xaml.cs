@@ -1,99 +1,150 @@
 ﻿using System;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.UI.Xaml;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Threading;
 using popotranslation.Services;
 using PopoTranslation.Windows.Diagnostics;
 
-namespace popotranslation
+namespace popotranslation;
+
+public partial class App : Application
 {
-    /// <summary>
-    /// Provides application-specific behavior to supplement the default Application class.
-    /// </summary>
-    public partial class App : Application
+    private const string InstanceMutexName = @"Local\PopoTranslation.SingleInstance";
+    private const string ActivateEventName = @"Local\PopoTranslation.Activate";
+    private readonly ApplicationLifetimeState _lifetime = new(
+        StartupRegistration.IsSilentLaunch(Environment.GetCommandLineArgs()));
+    private Mutex? _instanceMutex;
+    private EventWaitHandle? _activateEvent;
+    private RegisteredWaitHandle? _activateWait;
+    private MainWindow? _window;
+    private bool _ownsMutex;
+    private bool _instanceResourcesReleased;
+
+    public App()
     {
-        private const string InstanceMutexName = @"Local\PopoTranslation.SingleInstance";
-        private const string ActivateEventName = @"Local\PopoTranslation.Activate";
-        private Mutex? _instanceMutex;
-        private EventWaitHandle? _activateEvent;
-        private RegisteredWaitHandle? _activateWait;
-        private MainWindow? _window;
-        private bool _isPrimary;
-        private readonly bool _silentStartup = StartupRegistration.IsSilentLaunch(Environment.GetCommandLineArgs());
-        private int _activationRequested;
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+    }
 
-        /// <summary>
-        /// Initializes the singleton application object. This is the first line of authored code
-        /// executed, and as such is the logical equivalent of main() or WinMain().
-        /// </summary>
-        public App()
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        try
         {
-            InitializeComponent();
-
-            // Exceptions escaping synchronous XAML handlers or non-UI threads terminate the process; record them first.
-            // Async void continuations on the UI thread fail fast inside WinUI before these handlers run.
-            UnhandledException += (_, e) =>
-                DiagnosticLog.WriteCrash($"event=unhandled-exception source=xaml type={e.Exception?.GetType().Name ?? "unknown"} hresult={(e.Exception?.HResult ?? 0):X8}");
-            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-                DiagnosticLog.WriteCrash($"event=unhandled-exception source=appdomain type={e.ExceptionObject?.GetType().Name ?? "unknown"} terminating={e.IsTerminating}");
-            TaskScheduler.UnobservedTaskException += (_, e) =>
-            {
-                DiagnosticLog.WriteCrash($"event=unobserved-task-exception type={e.Exception.InnerException?.GetType().Name ?? e.Exception.GetType().Name}");
-                e.SetObserved();
-            };
-
+            // Create the event before acquiring the mutex. A second launch can signal
+            // activation even while the owner is still constructing its UI/services.
+            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
             _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out var createdNew);
-            _isPrimary = createdNew;
+            _ownsMutex = createdNew;
             if (!createdNew)
             {
-                // A normal second process wakes the existing instance and exits below.
-                if (!_silentStartup)
-                {
-                    try
-                    {
-                        using var activate = EventWaitHandle.OpenExisting(ActivateEventName);
-                        activate.Set();
-                    }
-                    catch (WaitHandleCannotBeOpenedException)
-                    {
-                        // The owner is exiting; the operating system will release the mutex.
-                    }
-                }
-                _instanceMutex.Dispose();
-                _instanceMutex = null;
+                if (_lifetime.ShouldActivateExistingInstance) _activateEvent.Set();
+                RequestExit();
                 return;
             }
-
-            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
             _activateWait = ThreadPool.RegisterWaitForSingleObject(
-                _activateEvent,
-                (_, _) =>
-                {
-                    Volatile.Write(ref _activationRequested, 1);
-                    var window = Volatile.Read(ref _window);
-                    if (window is null) return;
-                    window.DispatcherQueue.TryEnqueue(window.ShowSettings);
-                },
-                state: null,
-                millisecondsTimeOutInterval: Timeout.Infinite,
-                executeOnlyOnce: false);
+                _activateEvent, (_, _) => OnActivationRequested(), null,
+                Timeout.Infinite, executeOnlyOnce: false);
+            var window = new MainWindow(RequestExit);
+            _window = window;
+            MainWindow = window;
+            _ = new WindowInteropHelper(window).EnsureHandle();
+            await window.InitializeAsync();
+            if (_lifetime.CompleteInitialization(window.CanHide)) window.ShowSettings();
         }
-
-        /// <summary>
-        /// Invoked when the application is launched.
-        /// </summary>
-        /// <param name="args">Details about the launch request and process.</param>
-        protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
+        catch (Exception error)
         {
-            if (!_isPrimary)
+            DiagnosticLog.WriteCrash($"event=initialize-failed type={error.GetType().Name} hresult={error.HResult:X8}");
+            if (!_lifetime.IsExiting)
             {
-                Exit();
-                return;
+                var message = _window?.Settings.Localize("无法启动托盘或快捷键服务，请检查桌面环境后重启。")
+                    ?? "无法启动托盘或快捷键服务，请检查桌面环境后重启。";
+                MessageBox.Show(message, "PopoTranslation", MessageBoxButton.OK, MessageBoxImage.Error);
             }
-
-            var window = new MainWindow(startSilently: _silentStartup);
-            Volatile.Write(ref _window, window);
-            if (!_silentStartup || Volatile.Read(ref _activationRequested) != 0) window.Activate();
+            RequestExit();
         }
+    }
+
+    private void OnActivationRequested()
+    {
+        if (!_lifetime.RequestActivation() || Dispatcher.HasShutdownStarted) return;
+        try
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_lifetime.IsExiting) _window?.ShowSettings();
+            }));
+        }
+        catch (InvalidOperationException) when (_lifetime.IsExiting || Dispatcher.HasShutdownStarted) { }
+    }
+
+    internal void RequestExit()
+    {
+        if (!_lifetime.TryBeginExit()) return;
+        _activateWait?.Unregister(null);
+        _activateWait = null;
+        try { _window?.PrepareForExit(); }
+        catch (Exception error)
+        {
+            DiagnosticLog.WriteCrash($"event=shutdown-cleanup-failed type={error.GetType().Name}");
+        }
+        finally
+        {
+            ReleaseInstanceResources();
+            Shutdown();
+        }
+    }
+
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        // Never turn a Windows logoff/shutdown into close-to-tray.
+        RequestExit();
+        base.OnSessionEnding(e);
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _lifetime.TryBeginExit();
+        try { _window?.PrepareForExit(); }
+        finally
+        {
+            ReleaseInstanceResources();
+            DispatcherUnhandledException -= OnDispatcherUnhandledException;
+            AppDomain.CurrentDomain.UnhandledException -= OnDomainUnhandledException;
+            TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+            base.OnExit(e);
+        }
+    }
+
+    private void ReleaseInstanceResources()
+    {
+        if (_instanceResourcesReleased) return;
+        _instanceResourcesReleased = true;
+        _activateWait?.Unregister(null);
+        _activateWait = null;
+        _activateEvent?.Dispose();
+        _activateEvent = null;
+        if (_ownsMutex)
+        {
+            _instanceMutex?.ReleaseMutex();
+            _ownsMutex = false;
+        }
+        _instanceMutex?.Dispose();
+        _instanceMutex = null;
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e) =>
+        DiagnosticLog.WriteCrash($"event=unhandled-exception source=wpf type={e.Exception.GetType().Name} hresult={e.Exception.HResult:X8}");
+
+    private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e) =>
+        DiagnosticLog.WriteCrash($"event=unhandled-exception source=appdomain type={e.ExceptionObject?.GetType().Name ?? "unknown"} terminating={e.IsTerminating}");
+
+    private void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        DiagnosticLog.WriteCrash($"event=unobserved-task-exception type={e.Exception.InnerException?.GetType().Name ?? e.Exception.GetType().Name}");
+        e.SetObserved();
     }
 }

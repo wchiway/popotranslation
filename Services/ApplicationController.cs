@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.UI.Dispatching;
 using popotranslation.Views;
 using PopoTranslation.Core;
 using PopoTranslation.Infrastructure.Secrets;
@@ -26,7 +25,7 @@ internal sealed class ApplicationController : IDisposable
     private const string DefaultSelectionHotkey = "Ctrl+Alt+F9";
     private const string DefaultWholeHotkey = "Ctrl+Alt+F10";
     private readonly SettingsPage _page;
-    private readonly DispatcherQueue _dispatcher;
+    private readonly IUiDispatcher _dispatcher;
     private readonly Action _openSettings;
     private readonly Action _exit;
     private readonly string _iconPath;
@@ -44,6 +43,8 @@ internal sealed class ApplicationController : IDisposable
     private long _historyEpoch;
     private long _cacheEpoch;
     private readonly TranslationCoordinator _coordinator = new();
+    private readonly CancellationTokenSource _shutdown = new();
+    private volatile bool _recordingShortcut;
     private readonly object _startGate = new();
     private readonly FocusedEditorReader _editor = new();
     private NativeMessageWindow? _native;
@@ -62,7 +63,7 @@ internal sealed class ApplicationController : IDisposable
 
     public bool CanHide => _tray is not null;
 
-    public ApplicationController(SettingsPage page, DispatcherQueue dispatcher, Action openSettings, Action exit, string iconPath)
+    public ApplicationController(SettingsPage page, IUiDispatcher dispatcher, Action openSettings, Action exit, string iconPath)
     {
         _page = page;
         _dispatcher = dispatcher;
@@ -73,6 +74,7 @@ internal sealed class ApplicationController : IDisposable
         _settingsStore = new JsonSettingsStore(System.IO.Path.Combine(directory, "settings.json"));
         _preferencesStore = new JsonApplicationPreferencesStore(System.IO.Path.Combine(directory, "preferences.json"));
         _page.ApplicationSettingsChanged += OnApplicationSettingsChanged;
+        _page.ShortcutRecordingChanged += OnShortcutRecordingChanged;
         _secrets = new WindowsSecretStore(System.IO.Path.Combine(directory, "secrets"));
         _translationStore = new SqliteTranslationStore(System.IO.Path.Combine(directory, "translations.db"));
         _page.LoadHistoryAsync = LoadHistoryAsync;
@@ -213,6 +215,7 @@ internal sealed class ApplicationController : IDisposable
 
     private void RefreshProfileList()
     {
+        if (_disposed) return;
         var settings = _settings;
         if (settings is null) return;
         _page.SetProfiles(settings.Providers.Select(p => new ProfileOption(p.Id, p.Name)).ToArray(),
@@ -238,6 +241,7 @@ internal sealed class ApplicationController : IDisposable
     private async Task LoadProfileIntoPageAsync(AppSettings settings, ProviderProfile profile, bool hasKey, bool hasSecondary, AdvancedRequestOptions? advanced = null)
     {
         advanced ??= await ReadAdvancedOptionsAsync(profile);
+        if (_disposed) return;
         _page.LoadSettings(new SettingsForm(profile.Id, profile.Name, profile.Protocol.ToString(),
             profile.BaseUrl, profile.ModelId, "", hasKey, profile.TimeoutSeconds, settings.SourceLanguage,
             settings.TargetLanguage, settings.Style, settings.SelectionHotkey ?? DefaultSelectionHotkey,
@@ -342,6 +346,8 @@ internal sealed class ApplicationController : IDisposable
 
     private async Task<SettingsActionResult> SaveAsync(SettingsForm form)
     {
+        if (_disposed) return new(false, "应用正在退出。");
+        if (_saving) return new(false, "其他设置操作仍在进行。");
         if (_settingsUnavailable) return new(false, "现有设置无法读取，为避免覆盖，请先恢复设置文件后重启。");
         if (!_initialized) return new(false, "设置仍在加载，请稍后重试。");
         if (_hotkeys is null) return new(false, "快捷键服务不可用，请重启应用。");
@@ -452,6 +458,7 @@ internal sealed class ApplicationController : IDisposable
 
     private async Task<SettingsActionResult> TestConnectionAsync(SettingsForm form)
     {
+        if (_disposed) return new(false, "应用正在退出。");
         if (!_initialized) return new(false, "设置仍在加载，请稍后重试。");
         if (!TryBuildProfile(form, out var profile, out var error)) return new(false, error!);
         try
@@ -469,7 +476,8 @@ internal sealed class ApplicationController : IDisposable
             var advanced = IsMachine(profile.Protocol) ? new AdvancedRequestOptions() : new AdvancedRequestOptions(form.CustomHeadersJson, form.CustomBodyJson);
             try { if (!IsMachine(profile.Protocol)) advanced.Validate(profile.Protocol); }
             catch (ArgumentException) { return new(false, "高级请求设置无效，请检查 JSON 和受保护的请求字段。"); }
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile!.TimeoutSeconds));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(profile!.TimeoutSeconds));
             var result = await Task.Run(async () =>
             {
                 var provider = TranslationProviderFactory.Create(profile, key, secondary, advancedOptions: advanced);
@@ -512,8 +520,15 @@ internal sealed class ApplicationController : IDisposable
         return string.Join("+", parts);
     }
 
+    private void OnShortcutRecordingChanged(bool recording)
+    {
+        _recordingShortcut = recording;
+        if (recording) Invalidate();
+    }
+
     private void OnHotkey(HotkeyAction action)
     {
+        if (_recordingShortcut || _disposed) return;
         var foreground = FocusedEditorReader.GetForegroundWindowAtTrigger();
         var generation = Interlocked.Increment(ref _generation);
         DiagnosticLog.Write($"event=hotkey action={action} generation={generation} foreground={foreground}");
@@ -525,7 +540,7 @@ internal sealed class ApplicationController : IDisposable
     private bool OnTripleSpace()
     {
         var settings = _settings;
-        if (_disposed || _paused || _saving || !_initialized || settings?.Providers
+        if (_disposed || _paused || _saving || _recordingShortcut || !_initialized || settings?.Providers
             .FirstOrDefault(p => p.Id == settings.ActiveProviderId) is null)
             return false;
         OnHotkey(HotkeyAction.TripleSpace);
@@ -534,7 +549,7 @@ internal sealed class ApplicationController : IDisposable
 
     private async Task CaptureThenTranslateAsync(HotkeyAction action, nint foreground, long generation)
     {
-        if (_disposed || _paused || _saving || !IsCurrent(generation)) return;
+        if (_disposed || _paused || _saving || _recordingShortcut || !IsCurrent(generation)) return;
         var captureStarted = Environment.TickCount64;
         CaptureResult capture;
         try
@@ -558,7 +573,7 @@ internal sealed class ApplicationController : IDisposable
 
     private async Task TranslateAsync(HotkeyAction action, CaptureResult capture, long generation)
     {
-        if (_disposed || _paused || _saving || !IsCurrent(generation)) return;
+        if (_disposed || _paused || _saving || _recordingShortcut || !IsCurrent(generation)) return;
         _pending?.Cancel();
         _pending?.Dispose();
         _pending = new CancellationTokenSource();
@@ -758,6 +773,7 @@ internal sealed class ApplicationController : IDisposable
     {
         _dispatcher.TryEnqueue(() =>
         {
+            if (_disposed) return;
             _page.SetStatus(message, error);
             var localized = _page.Localize(message);
             var tray = _tray;
@@ -857,13 +873,25 @@ internal sealed class ApplicationController : IDisposable
         if (_disposed) return;
         _disposed = true;
         _page.ApplicationSettingsChanged -= OnApplicationSettingsChanged;
+        _page.ShortcutRecordingChanged -= OnShortcutRecordingChanged;
+        _shutdown.Cancel();
         Invalidate();
-        _pending?.Dispose();
-        _spaceHotkey?.Dispose();
+        if (_spaceHotkey is not null) _spaceHotkey.Triggered -= OnTripleSpace;
+        if (_tray is not null) _tray.ActionRequested -= OnTrayAction;
+        if (_hotkeys is not null) _hotkeys.TriggeredWithHotkey -= OnRegisteredHotkey;
+        DisposeService(_pending);
+        DisposeService(_spaceHotkey);
         _spaceHotkey = null;
-        _tray?.Dispose();
-        _hotkeys?.Dispose();
-        _native?.Dispose();
-        _editor.Dispose();
+        DisposeService(_tray);
+        DisposeService(_hotkeys);
+        DisposeService(_native);
+        DisposeService(_editor);
+        _shutdown.Dispose();
+    }
+
+    private static void DisposeService(IDisposable? service)
+    {
+        try { service?.Dispose(); }
+        catch (Exception error) { DiagnosticLog.Write($"event=service-dispose-failed type={error.GetType().Name}"); }
     }
 }

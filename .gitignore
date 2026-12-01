@@ -9,6 +9,7 @@
 *.sln.docstates
 
 # Publish and test outputs
+/build/
 artifacts/
 publish/
 TestResults/
